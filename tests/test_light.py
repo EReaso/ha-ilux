@@ -43,7 +43,7 @@ from iluxpy import (
     LightState,
     ResponseTimeoutError,
 )
-from iluxpy.color import hs_to_bytes, rgb_to_hs_bytes
+from iluxpy.color import hs_to_bytes
 from iluxpy.const import (
     BUNCH_EFFECTS,
     CCT_MAX,
@@ -71,7 +71,7 @@ from custom_components.ilux.const import (
 from custom_components.ilux.light import (
     color_temp_to_kelvin,
     kelvin_to_color_temp,
-    kelvin_to_rgb,
+    kelvin_to_emulated_hs_bytes,
     supported_color_modes,
     uses_emulated_color_temp,
 )
@@ -310,6 +310,16 @@ def test_helpers() -> None:
     assert supported_color_modes(rgb_only) == {ColorMode.HS, ColorMode.COLOR_TEMP}
     assert uses_emulated_color_temp(rgb_only)
 
+    # Emulated colour temperature is monotonic in both hue (warmer -> cooler) and sat.
+    assert kelvin_to_emulated_hs_bytes(1000) == (21, 255)
+    assert kelvin_to_emulated_hs_bytes(2000) == (36, 232)
+    assert kelvin_to_emulated_hs_bytes(4000) == (48, 178)
+    assert kelvin_to_emulated_hs_bytes(6500) == (54, 138)
+    assert kelvin_to_emulated_hs_bytes(500) == (21, 255)
+    assert kelvin_to_emulated_hs_bytes(9000) == (54, 138)
+    h_2700, s_2700 = kelvin_to_emulated_hs_bytes(2700)
+    assert 42 <= h_2700 <= 45 and 200 <= s_2700 <= 216
+
 
 # --- Commands -------------------------------------------------------------------------------
 
@@ -434,14 +444,14 @@ async def test_emulated_color_temp_on_rgb_lamp(
         state.attributes[ATTR_MAX_COLOR_TEMP_KELVIN] == EMULATED_MAX_COLOR_TEMP_KELVIN
     )
 
-    # Setting a warm colour temperature sends RGB-mapped (hue, sat) and stays in COLOR_TEMP.
+    # Setting a warm colour temperature sends calibrated (hue, sat) and stays in COLOR_TEMP.
     await _call(
         hass,
         SERVICE_TURN_ON,
         entity_id,
         **{ATTR_COLOR_TEMP_KELVIN: 2000, ATTR_BRIGHTNESS: 90},
     )
-    expected_hs = rgb_to_hs_bytes(*kelvin_to_rgb(2000))
+    expected_hs = kelvin_to_emulated_hs_bytes(2000)
     assert lamp.data_type == DataType.COLOR
     assert (lamp.hue, lamp.saturation, lamp.brightness) == (*expected_hs, 90)
     state = hass.states.get(entity_id)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import Any
 
@@ -18,9 +19,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.util.color import color_temperature_to_rgb
 from iluxpy import DataType, DeviceType, Effect, IluxError, IluxMesh, Light
-from iluxpy.color import rgb_to_hs_bytes
+from iluxpy.color import bytes_to_hs
 from iluxpy.const import (
     BUNCH_EFFECTS,
     CCT_MAX,
@@ -145,14 +145,38 @@ def color_temp_to_kelvin(value: int) -> int:
     return round(MIN_COLOR_TEMP_KELVIN + value * span / CCT_MAX)
 
 
-def kelvin_to_rgb(kelvin: float) -> tuple[int, int, int]:
-    """Convert a kelvin colour temperature to an RGB triple for RGB-only lamps."""
-    red, green, blue = color_temperature_to_rgb(kelvin)
-    return (
-        min(max(round(red), 0), 255),
-        min(max(round(green), 0), 255),
-        min(max(round(blue), 0), 255),
+# Calibrated (kelvin, hue_byte, sat_byte) anchor points for RGB-only iLUX lamps,
+# matched against a calibrated CCT bulb. On these fixtures, low sat_byte carries a
+# strong blue/magenta cast (weak green LED), so neutral-to-warm whites sit along
+# hue_byte 32..54 and sat_byte 138..245 rather than standard sRGB blackbody HS.
+_EMULATED_CT_ANCHORS: tuple[tuple[int, int, int], ...] = (
+    (1000, 21, 255),
+    (1800, 32, 245),
+    (2000, 36, 232),
+    (2500, 42, 216),
+    (3000, 45, 200),
+    (4000, 48, 178),
+    (5000, 51, 156),
+    (6500, 54, 138),
+)
+
+
+def kelvin_to_emulated_hs_bytes(kelvin: float) -> tuple[int, int]:
+    """Map a kelvin colour temperature to calibrated lamp (hue, sat) bytes."""
+    kelvin = min(
+        max(kelvin, EMULATED_MIN_COLOR_TEMP_KELVIN), EMULATED_MAX_COLOR_TEMP_KELVIN
     )
+    mired = 1_000_000.0 / kelvin
+    for (k_lo, h_lo, s_lo), (k_hi, h_hi, s_hi) in itertools.pairwise(
+        _EMULATED_CT_ANCHORS
+    ):
+        if kelvin <= k_hi:
+            m_lo = 1_000_000.0 / k_lo
+            m_hi = 1_000_000.0 / k_hi
+            t = (m_lo - mired) / (m_lo - m_hi) if m_lo != m_hi else 0.0
+            return round(h_lo + t * (h_hi - h_lo)), round(s_lo + t * (s_hi - s_lo))
+    _, hue, sat = _EMULATED_CT_ANCHORS[-1]
+    return hue, sat
 
 
 def uses_emulated_color_temp(light: Light | None) -> bool:
@@ -402,10 +426,14 @@ class IluxLight(IluxEntity, LightEntity):
                                 EMULATED_MAX_COLOR_TEMP_KELVIN,
                             )
                         )
-                        rgb = kelvin_to_rgb(target_kelvin)
-                        await mesh.turn_on(address, brightness=brightness, rgb=rgb)
+                        hue_byte, sat_byte = kelvin_to_emulated_hs_bytes(target_kelvin)
+                        await mesh.turn_on(
+                            address,
+                            brightness=brightness,
+                            hs=bytes_to_hs(hue_byte, sat_byte),
+                        )
                         self._emulated_color_temp_kelvin = target_kelvin
-                        self._emulated_color_temp_hs = rgb_to_hs_bytes(*rgb)
+                        self._emulated_color_temp_hs = (hue_byte, sat_byte)
                         self._attr_color_temp_kelvin = target_kelvin
                         self._attr_hs_color = None
                         self._attr_color_mode = ColorMode.COLOR_TEMP
