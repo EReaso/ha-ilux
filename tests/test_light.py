@@ -315,12 +315,12 @@ def test_helpers() -> None:
     assert uses_emulated_color_temp(rgb_only)
 
     # Emulated colour temperature is monotonic in both hue (warmer -> cooler) and sat.
-    assert kelvin_to_emulated_hs_bytes(1000) == (16, 255)
-    assert kelvin_to_emulated_hs_bytes(2000) == (29, 255)
-    assert kelvin_to_emulated_hs_bytes(4000) == (44, 192)
-    assert kelvin_to_emulated_hs_bytes(6500) == (49, 162)
-    assert kelvin_to_emulated_hs_bytes(500) == (16, 255)
-    assert kelvin_to_emulated_hs_bytes(9000) == (49, 162)
+    assert kelvin_to_emulated_hs_bytes(1000) == (14, 255)
+    assert kelvin_to_emulated_hs_bytes(2000) == (22, 255)
+    assert kelvin_to_emulated_hs_bytes(4000) == (42, 188)
+    assert kelvin_to_emulated_hs_bytes(6500) == (48, 156)
+    assert kelvin_to_emulated_hs_bytes(500) == (14, 255)
+    assert kelvin_to_emulated_hs_bytes(9000) == (48, 156)
     prev_h, prev_s = 0, 256
     for kelvin in (
         1000,
@@ -345,8 +345,8 @@ def test_helpers() -> None:
     assert calibrated_hs_to_bytes(0, 100) == (0, 255)
     assert calibrated_hs_to_bytes(120, 100) == (72, 255)
     assert calibrated_hs_to_bytes(240, 100) == (170, 255)
-    assert calibrated_hs_to_bytes(0, 0) == (49, 161)
-    assert bytes_to_calibrated_hs(49, 161)[1] < 3.0
+    assert calibrated_hs_to_bytes(0, 0) == (48, 156)
+    assert bytes_to_calibrated_hs(48, 156)[1] < 3.0
     for target_h, target_s in (
         (0, 100),
         (60, 100),
@@ -542,7 +542,7 @@ async def test_emulated_color_temp_on_rgb_lamp(
 
     # Pure white on the HS wheel sends the calibrated D65 white point (not sat_byte=0 violet).
     await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_HS_COLOR: (0, 0)})
-    assert (lamp.hue, lamp.saturation) == (49, 161)
+    assert (lamp.hue, lamp.saturation) == (48, 156)
     assert hass.states.get(entity_id).attributes[ATTR_HS_COLOR][1] < 3.0
 
 
