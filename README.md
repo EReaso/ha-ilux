@@ -1,5 +1,10 @@
 # ha-ilux
 
+> **Vibecoded, for personal use.** This project was written almost entirely with AI coding tools
+> (Claude), including the code, tests and documentation. It is designed for my own personal use and
+> shared as-is in case it helps someone else: expect rough edges, and no support or stability
+> guarantees.
+
 Home Assistant custom integration for **iLUX Mesh** Bluetooth lights (Lighting EVER / LE / Lepro lamps
 that use the *iLUX Mesh* app). Fully local, built on [iluxpy](https://github.com/EReaso/iluxpy).
 
@@ -48,6 +53,3 @@ uv venv --python 3.14 && uv pip install -r requirements_test.txt -e ../iluxpy
 .venv/bin/pytest tests --cov=custom_components.ilux
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
-
-CI needs a repository secret `ILUXPY_TOKEN`: a fine-grained token with read-only *Contents* access to
-`EReaso/iluxpy` (private).
