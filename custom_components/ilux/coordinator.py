@@ -51,8 +51,11 @@ type IluxConfigEntry = ConfigEntry[IluxMeshCoordinator]
 INFO_QUERY_TIMEOUT = 3.0
 # Upper bound for fetching details and names of all lamps during setup.
 INFO_FETCH_TIMEOUT = 20.0
-# How many lamps are queried at the same time.
-INFO_FETCH_CONCURRENCY = 4
+# Query lamps one at a time so responses do not collide on the Telink mesh relay.
+INFO_FETCH_CONCURRENCY = 1
+# Attempts per lamp for details during a single query pass.
+INFO_DETAILS_ATTEMPTS = 2
+INFO_DETAILS_RETRY_DELAY = 0.2
 # Upper bound for connecting and logging in to the mesh.
 CONNECT_TIMEOUT = 30.0
 # During setup, stop waiting for lamps once none has reported for this long.
@@ -94,6 +97,10 @@ class IluxMeshCoordinator:
         self._reconnect_unsub: CALLBACK_TYPE | None = None
         self._reconnect_job = HassJob(
             self._async_reconnect_timer, cancel_on_shutdown=True
+        )
+        self._info_retry_unsub: CALLBACK_TYPE | None = None
+        self._info_retry_job = HassJob(
+            self._async_info_retry_timer, cancel_on_shutdown=True
         )
         self._reconnect_delay = RECONNECT_INITIAL_DELAY
         self._connect_task: asyncio.Task[None] | None = None
@@ -228,6 +235,8 @@ class IluxMeshCoordinator:
         if not self.connected:
             # The connection dropped while we were fetching details.
             self._async_schedule_reconnect()
+        else:
+            self._async_schedule_missing_info_timer()
 
     @callback
     def async_begin_shutdown(self) -> list[asyncio.Task[None]]:
@@ -239,6 +248,7 @@ class IluxMeshCoordinator:
             self._bluetooth_unsub()
             self._bluetooth_unsub = None
         self._async_cancel_reconnect_timer()
+        self._async_cancel_info_retry_timer()
         tasks = list(self._tasks)
         if self._connect_task is not None:
             tasks.append(self._connect_task)
@@ -492,6 +502,7 @@ class IluxMeshCoordinator:
             self._async_cancel_reconnect_timer()
         else:
             _LOGGER.debug("%s: connection lost", self.mesh_name)
+            self._async_cancel_info_retry_timer()
             self._async_schedule_reconnect()
         self._async_notify_listeners()
 
@@ -593,12 +604,25 @@ class IluxMeshCoordinator:
             return
         light = mesh.get_light(address) or self._lights.get(address)
         if light is None or light.details is None:
-            try:
-                await mesh.get_details(address, timeout=INFO_QUERY_TIMEOUT)
-            except CONNECT_ERRORS as err:
-                _LOGGER.debug(
-                    "%s: no details from %#06x: %s", self.mesh_name, address, err
-                )
+            for attempt in range(INFO_DETAILS_ATTEMPTS):
+                try:
+                    await mesh.get_details(address, timeout=INFO_QUERY_TIMEOUT)
+                    break
+                except CONNECT_ERRORS as err:
+                    _LOGGER.debug(
+                        "%s: no details from %#06x (attempt %d/%d): %s",
+                        self.mesh_name,
+                        address,
+                        attempt + 1,
+                        INFO_DETAILS_ATTEMPTS,
+                        err,
+                    )
+                    if (
+                        attempt + 1 < INFO_DETAILS_ATTEMPTS
+                        and self.connected
+                        and not self._stopping
+                    ):
+                        await asyncio.sleep(INFO_DETAILS_RETRY_DELAY)
         if light is None or light.name is None:
             try:
                 await mesh.get_name(address, timeout=INFO_QUERY_TIMEOUT)
@@ -608,6 +632,42 @@ class IluxMeshCoordinator:
                 )
         if (current := mesh.get_light(address)) is not None:
             self._async_store_light(current)
+
+    @callback
+    def _async_cancel_info_retry_timer(self) -> None:
+        if self._info_retry_unsub is not None:
+            self._info_retry_unsub()
+            self._info_retry_unsub = None
+
+    @callback
+    def _async_schedule_missing_info_timer(self) -> None:
+        """Schedule a periodic retry if any known online lamp is still missing details."""
+        if (
+            self._stopping
+            or not self._startup_done
+            or self.hass.is_stopping
+            or not self.connected
+            or self._info_retry_unsub is not None
+        ):
+            return
+        if not any(
+            (light := self._lights.get(addr)) is not None
+            and light.online
+            and light.details is None
+            for addr in self._known_addresses
+        ):
+            return
+        self._info_retry_unsub = async_call_later(
+            self.hass, INFO_RETRY_COOLDOWN, self._info_retry_job
+        )
+
+    @callback
+    def _async_info_retry_timer(self, _now: Any) -> None:
+        self._info_retry_unsub = None
+        for address in list(self._known_addresses):
+            light = self._lights.get(address)
+            if light is not None and light.online and light.details is None:
+                self._async_maybe_schedule_info_retry(address)
 
     @callback
     def _async_maybe_schedule_info_retry(self, address: int) -> None:
@@ -646,6 +706,7 @@ class IluxMeshCoordinator:
             self._fetching_info.discard(address)
         if not self._stopping and (light := self._lights.get(address)) is not None:
             self._async_notify_light(light)
+        self._async_schedule_missing_info_timer()
 
     async def _async_add_new_light(self, address: int) -> None:
         try:

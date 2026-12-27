@@ -317,10 +317,14 @@ def test_helpers() -> None:
     # Emulated colour temperature is monotonic in both hue (warmer -> cooler) and sat.
     assert kelvin_to_emulated_hs_bytes(1000) == (14, 255)
     assert kelvin_to_emulated_hs_bytes(2000) == (22, 255)
-    assert kelvin_to_emulated_hs_bytes(4000) == (42, 188)
-    assert kelvin_to_emulated_hs_bytes(6500) == (48, 156)
+    assert kelvin_to_emulated_hs_bytes(4000) == (42, 184)
+    assert kelvin_to_emulated_hs_bytes(6500) == (48, 155)
     assert kelvin_to_emulated_hs_bytes(500) == (14, 255)
-    assert kelvin_to_emulated_hs_bytes(9000) == (48, 156)
+    assert kelvin_to_emulated_hs_bytes(9000) == (48, 155)
+    # Older fw <= 5 RGB floodlights apply a hue offset to compensate for stronger green.
+    assert kelvin_to_emulated_hs_bytes(4000, firmware_version=7) == (42, 184)
+    assert kelvin_to_emulated_hs_bytes(4000, firmware_version=5) == (39, 184)
+    assert kelvin_to_emulated_hs_bytes(2000, firmware_version=5) == (19, 255)
     prev_h, prev_s = 0, 256
     for kelvin in (
         1000,
@@ -497,7 +501,9 @@ async def test_emulated_color_temp_on_rgb_lamp(
         entity_id,
         **{ATTR_COLOR_TEMP_KELVIN: 2000, ATTR_BRIGHTNESS: 90},
     )
-    expected_hs = kelvin_to_emulated_hs_bytes(2000)
+    expected_hs = kelvin_to_emulated_hs_bytes(
+        2000, firmware_version=lamp.firmware_version
+    )
     assert lamp.data_type == DataType.COLOR
     assert (lamp.hue, lamp.saturation, lamp.brightness) == (*expected_hs, 90)
     state = hass.states.get(entity_id)
@@ -929,3 +935,45 @@ async def test_missing_details_retried_and_model_preserved(
     assert device is not None
     assert device.model == "Light RGBWC"
     assert hass.states.get(entity_id).state == STATE_ON
+
+
+@pytest.mark.parametrize(
+    "lamps",
+    [
+        [
+            SimulatedLamp(
+                0x81,
+                mac=DESK_MAC,
+                name="Floodlight",
+                device_type=DeviceType.LIGHT_RGB,
+                firmware_version=7,
+                is_on=True,
+            )
+        ]
+    ],
+)
+async def test_missing_details_retried_by_timer_without_unsolicited_reports(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    mock_ilux_mesh: list[IluxMesh],
+    entity_registry: er.EntityRegistry,
+    sim: SimulatedMesh,
+) -> None:
+    """Missing details at startup are retried automatically even if the lamp stays silent."""
+    from custom_components.ilux.coordinator import INFO_RETRY_COOLDOWN
+
+    with patch.object(
+        IluxMesh, "get_details", side_effect=ResponseTimeoutError("no answer")
+    ):
+        await setup_entry(hass, config_entry)
+
+    entity_id = _entity_id(entity_registry, 0x81)
+    assert hass.states.get(entity_id).attributes[ATTR_MIN_COLOR_TEMP_KELVIN] == (
+        MIN_COLOR_TEMP_KELVIN
+    )
+
+    # Without any lamp notification, the retry timer fetches details and enables emulated CT.
+    await _advance(hass, INFO_RETRY_COOLDOWN + 1)
+    assert hass.states.get(entity_id).attributes[ATTR_MIN_COLOR_TEMP_KELVIN] == (
+        EMULATED_MIN_COLOR_TEMP_KELVIN
+    )

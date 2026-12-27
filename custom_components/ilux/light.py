@@ -409,7 +409,15 @@ class IluxLight(IluxEntity, LightEntity):
                                 EMULATED_MAX_COLOR_TEMP_KELVIN,
                             )
                         )
-                        hue_byte, sat_byte = kelvin_to_emulated_hs_bytes(target_kelvin)
+                        light = self.light
+                        firmware_version = (
+                            light.details.firmware_version
+                            if light is not None and light.details is not None
+                            else None
+                        )
+                        hue_byte, sat_byte = kelvin_to_emulated_hs_bytes(
+                            target_kelvin, firmware_version=firmware_version
+                        )
                         await mesh.turn_on(
                             address,
                             brightness=brightness,

@@ -19,9 +19,9 @@ import itertools
 
 from .const import EMULATED_MAX_COLOR_TEMP_KELVIN, EMULATED_MIN_COLOR_TEMP_KELVIN
 
-# Calibrated (kelvin, hue_byte, sat_byte) anchors for RGB-only iLUX lamps,
-# matched directly against a calibrated CCT bulb on a neutral white surface (1801-6500 K,
-# with candle extrapolation down to 1000 K).
+# Calibrated (kelvin, hue_byte, sat_byte) anchors for RGB-only iLUX lamps (fw 7),
+# matched against a calibrated CCT bulb on a neutral white surface (1801-6500 K,
+# with candle extrapolation down to 1000 K) and eye-verified at 4000 K.
 _EMULATED_CT_ANCHORS: tuple[tuple[int, int, int], ...] = (
     (1000, 14, 255),
     (1800, 19, 255),
@@ -30,14 +30,19 @@ _EMULATED_CT_ANCHORS: tuple[tuple[int, int, int], ...] = (
     (2200, 28, 255),
     (2500, 34, 245),
     (2700, 36, 232),
-    (3000, 38, 215),
-    (3500, 40, 199),
-    (4000, 42, 188),
-    (4500, 44, 177),
-    (5000, 45, 171),
-    (5500, 46, 165),
-    (6500, 48, 156),
+    (3000, 38, 214),
+    (3500, 40, 198),
+    (4000, 42, 184),
+    (4500, 44, 174),
+    (5000, 45, 168),
+    (5500, 46, 163),
+    (6500, 48, 155),
 )
+
+# Older RGB-only firmware (fw <= 5) ramps green earlier in the hue wheel than fw 7,
+# shifting emulated white tones green unless compensated.
+_LEGACY_FW_MAX_VERSION = 5
+_LEGACY_FW_CT_HUE_OFFSET = -3
 
 # fmt: off
 _H_KNOTS: tuple[int, ...] = (0, 11, 16, 21, 24, 28, 32, 36, 39, 42, 45, 47, 49, 51, 53, 55, 57, 64, 85, 88, 96, 104, 107, 112, 117, 120, 128, 139, 149, 160, 168, 171, 176, 181, 184, 192, 213, 224, 232, 235, 240, 245, 248)
@@ -283,12 +288,15 @@ def calibrated_hs_to_bytes(hue: float, saturation: float) -> tuple[int, int]:
     return (best_hb, best_sb)
 
 
-def kelvin_to_emulated_hs_bytes(kelvin: float) -> tuple[int, int]:
+def kelvin_to_emulated_hs_bytes(
+    kelvin: float, *, firmware_version: int | None = None
+) -> tuple[int, int]:
     """Map a kelvin colour temperature to calibrated RGB-only lamp (hue, sat) bytes."""
     kelvin = min(
         max(kelvin, EMULATED_MIN_COLOR_TEMP_KELVIN), EMULATED_MAX_COLOR_TEMP_KELVIN
     )
     mired = 1_000_000.0 / kelvin
+    hue, sat = _EMULATED_CT_ANCHORS[-1][1], _EMULATED_CT_ANCHORS[-1][2]
     for (k_lo, h_lo, s_lo), (k_hi, h_hi, s_hi) in itertools.pairwise(
         _EMULATED_CT_ANCHORS
     ):
@@ -296,6 +304,9 @@ def kelvin_to_emulated_hs_bytes(kelvin: float) -> tuple[int, int]:
             m_lo = 1_000_000.0 / k_lo
             m_hi = 1_000_000.0 / k_hi
             t = (m_lo - mired) / (m_lo - m_hi) if m_lo != m_hi else 0.0
-            return round(h_lo + t * (h_hi - h_lo)), round(s_lo + t * (s_hi - s_lo))
-    _, hue, sat = _EMULATED_CT_ANCHORS[-1]
+            hue = round(h_lo + t * (h_hi - h_lo))
+            sat = round(s_lo + t * (s_hi - s_lo))
+            break
+    if firmware_version is not None and firmware_version <= _LEGACY_FW_MAX_VERSION:
+        hue = max(0, hue + _LEGACY_FW_CT_HUE_OFFSET)
     return hue, sat
