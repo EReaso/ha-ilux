@@ -1,12 +1,52 @@
 {
   "config": {
+    "flow_title": "{name}",
     "step": {
       "user": {
-        "description": "Set up the iLux integration."
+        "description": "Choose the iLUX Mesh network to set up. All lamps in the mesh are added together. New or factory-reset lamps are in the mesh called LEMesh.",
+        "data": {
+          "mesh_name": "Mesh"
+        },
+        "data_description": {
+          "mesh_name": "The mesh name the lamps advertise over Bluetooth."
+        }
+      },
+      "bluetooth_confirm": {
+        "description": "Do you want to set up the iLUX Mesh network {name}? Its password can be worked out from its name, so you don't need to enter it."
+      },
+      "password": {
+        "description": "Enter the password of the iLUX Mesh network {name}.",
+        "data": {
+          "mesh_password": "Password"
+        },
+        "data_description": {
+          "mesh_password": "The mesh password, at most 16 characters. Meshes created by the iLUX Mesh app have a 4-digit password."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Authentication expired for {name}",
+        "description": "The iLUX Mesh network {name} no longer accepts the stored password. Enter the current mesh password.",
+        "data": {
+          "mesh_password": "Password"
+        },
+        "data_description": {
+          "mesh_password": "The mesh password, at most 16 characters. Meshes created by the iLUX Mesh app have a 4-digit password."
+        }
       }
     },
+    "error": {
+      "cannot_connect": "Failed to connect",
+      "invalid_auth": "The lamp rejected the login. Check the mesh password.",
+      "invalid_password": "The password cannot be used. It must not be empty or longer than 16 characters.",
+      "not_in_range": "No lamp of this mesh is in range of a connectable Bluetooth adapter or proxy.",
+      "unknown": "Unexpected error"
+    },
     "abort": {
-      "single_instance_allowed": "Already configured. Only a single configuration possible."
+      "already_configured": "This mesh is already configured.",
+      "already_in_progress": "This is already being configured. Finish the existing configuration before starting again.",
+      "no_devices_found": "No unconfigured iLUX lamps were found in range of a connectable Bluetooth adapter or proxy.",
+      "not_supported": "This device is not a supported iLUX lamp.",
+      "reauth_successful": "Re-authentication was successful"
     }
   }
 }

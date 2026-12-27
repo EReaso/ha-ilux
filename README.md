@@ -1,10 +1,23 @@
 # ha-ilux
 
-Home Assistant custom integration for iLux.
+Home Assistant custom integration for **iLUX Mesh** Bluetooth lights (Lighting EVER / LE / Lepro lamps
+that use the *iLUX Mesh* app). Fully local, built on [iluxpy](https://github.com/EReaso/iluxpy).
 
-> Work in progress — currently an empty scaffold with no platforms.
+> **Status: alpha.** Tested against iluxpy's simulated mesh; please report how it behaves with real lamps.
+
+## Features
+
+- Bluetooth discovery of iLUX meshes (local adapters and ESPHome Bluetooth proxies).
+- No password needed for app-created meshes (`DDHHMM` names) or new lamps (`LEMesh`); custom meshes ask for one.
+- One config entry per mesh, one light entity per lamp, push updates (no polling).
+- On/off, brightness, HS colour, colour temperature and built-in effects, depending on lamp type.
+- Lamps that join the mesh later are added automatically.
+- Automatic reconnect with backoff; switches to another lamp of the mesh if the current one disappears.
+- Re-authentication flow if the mesh password changes; diagnostics with the password redacted.
 
 ## Installation
+
+Requires Home Assistant 2026.10+ with Bluetooth set up.
 
 ### HACS (custom repository)
 
@@ -16,6 +29,25 @@ Home Assistant custom integration for iLux.
 
 Copy `custom_components/ilux` into your Home Assistant `config/custom_components/` directory and restart.
 
+iluxpy isn't on PyPI yet, so Home Assistant installs it from GitHub (pinned commit in `manifest.json`).
+
 ## Setup
 
-Settings → Devices & Services → Add Integration → **iLux**
+Lamps in range are discovered automatically. Otherwise: Settings → Devices & Services → Add Integration →
+**iLux**, then pick the mesh.
+
+## Known gaps
+
+- Which end of the colour-temperature scale is warm is unverified (`COLOR_TEMP_ZERO_IS_WARM` in `const.py`).
+- Discovery matches Telink's Bluetooth company ID, which other Telink-mesh brands share.
+
+## Development
+
+```sh
+uv venv --python 3.14 && uv pip install -r requirements_test.txt -e ../iluxpy
+.venv/bin/pytest tests --cov=custom_components.ilux
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+```
+
+CI needs a repository secret `ILUXPY_TOKEN`: a fine-grained token with read-only *Contents* access to
+`EReaso/iluxpy` (private).

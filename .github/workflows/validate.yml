@@ -11,3 +11,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: home-assistant/actions/hassfest@master
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements_test.txt
+
+      - name: Install dependencies
+        env:
+          # iluxpy is a private repository. ILUXPY_TOKEN is a repository secret holding a
+          # (fine-grained) personal access token with read-only "Contents" access to EReaso/iluxpy.
+          ILUXPY_TOKEN: ${{ secrets.ILUXPY_TOKEN }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements_test.txt
+          pip install "git+https://x-access-token:${ILUXPY_TOKEN}@github.com/EReaso/iluxpy@279435ccf1d39870d62d7e38086518df5ca06fcb"
+
+      - name: Ruff (lint)
+        run: ruff check .
+
+      - name: Ruff (format)
+        run: ruff format --check .
+
+      - name: Pytest
+        run: pytest --cov=custom_components.ilux --cov-report=term-missing

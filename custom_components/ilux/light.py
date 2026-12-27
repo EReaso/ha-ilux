@@ -1,0 +1,327 @@
+"""Light platform for iLux lamps."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from bleak.exc import BleakError
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
+    ATTR_HS_COLOR,
+    EFFECT_OFF,
+    ColorMode,
+    LightEntity,
+    LightEntityFeature,
+    brightness_supported,
+)
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from iluxpy import DataType, DeviceType, Effect, IluxError, IluxMesh, Light
+from iluxpy.const import BUNCH_EFFECTS, EFFECT_NAMES, LIGHT_EFFECTS, LIGHT_TYPES
+
+from .const import (
+    COLOR_TEMP_ZERO_IS_WARM,
+    MAX_COLOR_TEMP_KELVIN,
+    MIN_COLOR_TEMP_KELVIN,
+    SIGNAL_NEW_LIGHT,
+)
+from .coordinator import IluxConfigEntry, IluxMeshCoordinator
+from .entity import IluxEntity
+
+_LOGGER = logging.getLogger(__name__)
+
+PARALLEL_UPDATES = 0
+
+DEFAULT_COLOR_MODES = {ColorMode.HS, ColorMode.COLOR_TEMP}
+_DATA_TYPE_COLOR_MODES: dict[int, ColorMode] = {
+    DataType.SWITCH: ColorMode.ONOFF,
+    DataType.LEVEL: ColorMode.BRIGHTNESS,
+    DataType.COLOR: ColorMode.HS,
+    DataType.CCT: ColorMode.COLOR_TEMP,
+}
+_COLOR_MODE_PRIORITY = (
+    ColorMode.COLOR_TEMP,
+    ColorMode.HS,
+    ColorMode.BRIGHTNESS,
+    ColorMode.ONOFF,
+)
+_COMMAND_ERRORS = (IluxError, BleakError, TimeoutError)
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: IluxConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+) -> None:
+    """Set up a light for every lamp of the mesh, now and as new lamps appear."""
+    coordinator = entry.runtime_data
+    added: set[int] = set()
+
+    @callback
+    def _async_add_lights(addresses: list[int]) -> None:
+        if coordinator.stopping:
+            return
+        entities: list[IluxLight] = []
+        for address in addresses:
+            if address in added:
+                continue
+            added.add(address)
+            if not is_light(coordinator.get_light(address)):
+                _LOGGER.debug(
+                    "%s: %#06x is not a light", coordinator.mesh_name, address
+                )
+                continue
+            entities.append(IluxLight(coordinator, address))
+        if entities:
+            async_add_entities(entities)
+
+    @callback
+    def _async_new_light(address: int) -> None:
+        _async_add_lights([address])
+
+    entry.async_on_unload(
+        async_dispatcher_connect(
+            hass, SIGNAL_NEW_LIGHT.format(entry.entry_id), _async_new_light
+        )
+    )
+    _async_add_lights(sorted(coordinator.known_addresses))
+
+
+def is_light(light: Light | None) -> bool:
+    """Return False only for mesh devices known not to be lights (remotes, sensors...)."""
+    if light is None or light.details is None:
+        return True
+    device_type = light.details.device_type
+    if not isinstance(device_type, DeviceType):
+        return True
+    return device_type in LIGHT_TYPES or device_type == DeviceType.LIGHT_SWITCH
+
+
+def kelvin_to_color_temp(kelvin: float) -> int:
+    """Convert kelvin to iluxpy's 0-100 colour temperature scale."""
+    kelvin = min(max(kelvin, MIN_COLOR_TEMP_KELVIN), MAX_COLOR_TEMP_KELVIN)
+    span = MAX_COLOR_TEMP_KELVIN - MIN_COLOR_TEMP_KELVIN
+    value = round((kelvin - MIN_COLOR_TEMP_KELVIN) * 100 / span)
+    return value if COLOR_TEMP_ZERO_IS_WARM else 100 - value
+
+
+def color_temp_to_kelvin(value: int) -> int:
+    """Convert iluxpy's 0-100 colour temperature scale to kelvin."""
+    value = min(max(value, 0), 100)
+    if not COLOR_TEMP_ZERO_IS_WARM:
+        value = 100 - value
+    span = MAX_COLOR_TEMP_KELVIN - MIN_COLOR_TEMP_KELVIN
+    return round(MIN_COLOR_TEMP_KELVIN + value * span / 100)
+
+
+def supported_color_modes(light: Light | None) -> set[ColorMode]:
+    """Return the colour modes a lamp supports, from its device details."""
+    details = light.details if light is not None else None
+    if details is None:
+        return set(DEFAULT_COLOR_MODES)
+    if details.supports_color and details.supports_color_temp:
+        return {ColorMode.HS, ColorMode.COLOR_TEMP}
+    if details.supports_color:
+        return {ColorMode.HS}
+    if details.supports_color_temp:
+        return {ColorMode.COLOR_TEMP}
+    if details.supports_brightness:
+        return {ColorMode.BRIGHTNESS}
+    return {ColorMode.ONOFF}
+
+
+def supported_effects(light: Light | None) -> tuple[Effect, ...]:
+    """Return the effects the app offers for a lamp."""
+    details = light.details if light is not None else None
+    if details is None:
+        return LIGHT_EFFECTS
+    if details.device_type == DeviceType.LIGHT_BUNCH:
+        return BUNCH_EFFECTS
+    if details.supports_color:
+        return LIGHT_EFFECTS
+    return ()
+
+
+def effect_name(effect: Effect | int) -> str:
+    """Return the app's name for an effect."""
+    if isinstance(effect, Effect) and effect in EFFECT_NAMES:
+        return EFFECT_NAMES[effect]
+    return f"Effect {int(effect)}"
+
+
+class IluxLight(IluxEntity, LightEntity):
+    """One iLUX lamp."""
+
+    _attr_name = None
+    _attr_min_color_temp_kelvin = MIN_COLOR_TEMP_KELVIN
+    _attr_max_color_temp_kelvin = MAX_COLOR_TEMP_KELVIN
+
+    def __init__(self, coordinator: IluxMeshCoordinator, address: int) -> None:
+        """Initialize the light."""
+        super().__init__(coordinator, address)
+        self._effects: dict[str, Effect | int] = {}
+        # Effects the lamp reported running that the app doesn't list for its type.
+        self._extra_effects: dict[str, Effect | int] = {}
+        self._async_update_attrs(self.light)
+
+    @callback
+    def _async_light_updated(self, light: Light) -> None:
+        self._async_update_attrs(light)
+
+    @callback
+    def _async_update_attrs(self, light: Light | None) -> None:
+        """Set the entity attributes from the lamp's capabilities and last reported state."""
+        modes = supported_color_modes(light)
+        self._attr_supported_color_modes = modes
+        effects: dict[str, Effect | int] = {
+            effect_name(effect): effect for effect in supported_effects(light)
+        }
+        state = light.state if light is not None else None
+        if effects and state is not None and state.effect_active:
+            self._async_remember_effect(effects, state.effect)
+        if effects:
+            effects.update(self._extra_effects)
+        self._effects = effects
+        if self._effects:
+            self._attr_effect_list = [EFFECT_OFF, *self._effects]
+            self._attr_supported_features = LightEntityFeature.EFFECT
+        else:
+            self._attr_effect_list = None
+            self._attr_supported_features = LightEntityFeature(0)
+
+        if state is None:
+            self._attr_color_mode = self._fallback_color_mode(modes)
+            return
+        self._attr_is_on = state.is_on
+        self._attr_brightness = state.brightness
+        self._attr_hs_color = state.hs_color
+        self._attr_color_temp_kelvin = (
+            color_temp_to_kelvin(state.color_temp)
+            if state.color_temp is not None
+            else None
+        )
+        if state.effect_active and self._effects and state.effect is not None:
+            self._attr_effect = self._effect_name_for(state.effect)
+            self._attr_color_mode = self._effect_color_mode(modes)
+            return
+        # Lamps without effects that report one anyway get a regular colour mode.
+        self._attr_effect = EFFECT_OFF if self._effects else None
+        wanted = (
+            _DATA_TYPE_COLOR_MODES.get(state.data_type) if state.data_type else None
+        )
+        if wanted is not None and wanted in modes:
+            self._attr_color_mode = wanted
+        else:
+            self._attr_color_mode = self._fallback_color_mode(modes)
+
+    def _async_remember_effect(
+        self, effects: dict[str, Effect | int], effect: Effect | int | None
+    ) -> None:
+        """Make sure a running effect has a name in the effect list."""
+        if effect is None or effect in effects.values():
+            return
+        if effect in self._extra_effects.values():
+            return
+        name = effect_name(effect)
+        if name in effects or name in self._extra_effects or name == EFFECT_OFF:
+            name = f"{name} ({int(effect)})"
+        self._extra_effects[name] = effect
+
+    def _effect_name_for(self, effect: Effect | int) -> str:
+        """Return the effect-list name of a running effect."""
+        for name, value in self._effects.items():
+            if value == effect:
+                return name
+        return effect_name(effect)
+
+    @staticmethod
+    def _effect_color_mode(modes: set[ColorMode]) -> ColorMode:
+        """While an effect runs, only brightness (or nothing) can be adjusted."""
+        return ColorMode.BRIGHTNESS if brightness_supported(modes) else ColorMode.ONOFF
+
+    def _fallback_color_mode(self, modes: set[ColorMode]) -> ColorMode:
+        """Keep the current colour mode if it is still valid, else pick the best supported."""
+        current = self._attr_color_mode
+        if isinstance(current, ColorMode) and current in modes:
+            return current
+        return next(mode for mode in _COLOR_MODE_PRIORITY if mode in modes)
+
+    def _require_mesh(self) -> IluxMesh:
+        mesh = self.coordinator.mesh
+        if mesh is None or not self.coordinator.connected:
+            raise HomeAssistantError(
+                f"Mesh {self.coordinator.mesh_name} is not connected"
+            )
+        return mesh
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """Turn the lamp on, optionally setting brightness, colour or an effect."""
+        brightness: int | None = kwargs.get(ATTR_BRIGHTNESS)
+        hs_color: tuple[float, float] | None = kwargs.get(ATTR_HS_COLOR)
+        kelvin: int | None = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
+        effect: str | None = kwargs.get(ATTR_EFFECT)
+        if effect is not None and effect != EFFECT_OFF and effect not in self._effects:
+            raise ServiceValidationError(
+                f"Unknown effect {effect!r} for {self.entity_id}"
+            )
+
+        mesh = self._require_mesh()
+        address = self.address
+        modes = self.supported_color_modes or set()
+        effect_running = self.effect not in (None, EFFECT_OFF)
+        try:
+            if effect is not None and effect != EFFECT_OFF:
+                if not self.is_on:
+                    await mesh.turn_on(address)
+                await mesh.set_effect(self._effects[effect], address)
+                if brightness is not None:
+                    await mesh.set_brightness(brightness, address)
+                self._attr_effect = effect
+                self._attr_color_mode = self._effect_color_mode(modes)
+            else:
+                if effect == EFFECT_OFF and effect_running:
+                    await mesh.stop_effect(address)
+                if hs_color is not None:
+                    await mesh.turn_on(address, brightness=brightness, hs=hs_color)
+                    self._attr_hs_color = hs_color
+                    self._attr_color_mode = ColorMode.HS
+                elif kelvin is not None:
+                    color_temp = kelvin_to_color_temp(kelvin)
+                    await mesh.turn_on(
+                        address, brightness=brightness, color_temp=color_temp
+                    )
+                    self._attr_color_temp_kelvin = color_temp_to_kelvin(color_temp)
+                    self._attr_color_mode = ColorMode.COLOR_TEMP
+                else:
+                    await mesh.turn_on(address, brightness=brightness)
+                if effect_running and (effect == EFFECT_OFF or hs_color or kelvin):
+                    self._attr_effect = EFFECT_OFF
+                    if self._attr_color_mode not in modes:
+                        self._attr_color_mode = self._fallback_color_mode(modes)
+        except _COMMAND_ERRORS as err:
+            raise HomeAssistantError(
+                f"Failed to turn on {self.entity_id}: {err}"
+            ) from err
+
+        # Optimistic; the lamp's next status report overwrites this.
+        self._attr_is_on = True
+        if brightness is not None:
+            self._attr_brightness = brightness
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """Turn the lamp off."""
+        mesh = self._require_mesh()
+        try:
+            await mesh.turn_off(self.address)
+        except _COMMAND_ERRORS as err:
+            raise HomeAssistantError(
+                f"Failed to turn off {self.entity_id}: {err}"
+            ) from err
+        self._attr_is_on = False
+        self.async_write_ha_state()

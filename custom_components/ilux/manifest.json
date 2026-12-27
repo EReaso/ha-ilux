@@ -1,14 +1,20 @@
 {
   "domain": "ilux",
   "name": "iLux",
+  "bluetooth": [
+    {
+      "manufacturer_id": 529,
+      "connectable": true
+    }
+  ],
   "codeowners": ["@EReaso"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["bluetooth_adapters"],
   "documentation": "https://github.com/EReaso/ha-ilux",
   "integration_type": "hub",
-  "iot_class": "local_polling",
+  "iot_class": "local_push",
   "issue_tracker": "https://github.com/EReaso/ha-ilux/issues",
-  "requirements": [],
-  "single_config_entry": true,
+  "loggers": ["iluxpy"],
+  "requirements": ["iluxpy@git+https://github.com/EReaso/iluxpy@279435ccf1d39870d62d7e38086518df5ca06fcb"],
   "version": "0.1.0"
 }
