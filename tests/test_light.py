@@ -59,6 +59,10 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
+from custom_components.ilux.color_calibration import (
+    bytes_to_calibrated_hs,
+    calibrated_hs_to_bytes,
+)
 from custom_components.ilux.const import (
     DOMAIN,
     EMULATED_MAX_COLOR_TEMP_KELVIN,
@@ -311,14 +315,56 @@ def test_helpers() -> None:
     assert uses_emulated_color_temp(rgb_only)
 
     # Emulated colour temperature is monotonic in both hue (warmer -> cooler) and sat.
-    assert kelvin_to_emulated_hs_bytes(1000) == (21, 255)
-    assert kelvin_to_emulated_hs_bytes(2000) == (36, 232)
-    assert kelvin_to_emulated_hs_bytes(4000) == (48, 178)
-    assert kelvin_to_emulated_hs_bytes(6500) == (54, 138)
-    assert kelvin_to_emulated_hs_bytes(500) == (21, 255)
-    assert kelvin_to_emulated_hs_bytes(9000) == (54, 138)
-    h_2700, s_2700 = kelvin_to_emulated_hs_bytes(2700)
-    assert 42 <= h_2700 <= 45 and 200 <= s_2700 <= 216
+    assert kelvin_to_emulated_hs_bytes(1000) == (16, 255)
+    assert kelvin_to_emulated_hs_bytes(2000) == (29, 255)
+    assert kelvin_to_emulated_hs_bytes(4000) == (44, 192)
+    assert kelvin_to_emulated_hs_bytes(6500) == (49, 162)
+    assert kelvin_to_emulated_hs_bytes(500) == (16, 255)
+    assert kelvin_to_emulated_hs_bytes(9000) == (49, 162)
+    prev_h, prev_s = 0, 256
+    for kelvin in (
+        1000,
+        1800,
+        2000,
+        2200,
+        2500,
+        2700,
+        3000,
+        3500,
+        4000,
+        4500,
+        5000,
+        5500,
+        6500,
+    ):
+        h_val, s_val = kelvin_to_emulated_hs_bytes(kelvin)
+        assert h_val >= prev_h and s_val <= prev_s
+        prev_h, prev_s = h_val, s_val
+
+    # Calibrated 2D HS wheel maps primaries, secondaries, white and pastels accurately.
+    assert calibrated_hs_to_bytes(0, 100) == (0, 255)
+    assert calibrated_hs_to_bytes(120, 100) == (72, 255)
+    assert calibrated_hs_to_bytes(240, 100) == (170, 255)
+    assert calibrated_hs_to_bytes(0, 0) == (49, 161)
+    assert bytes_to_calibrated_hs(49, 161)[1] < 3.0
+    for target_h, target_s in (
+        (0, 100),
+        (60, 100),
+        (120, 100),
+        (180, 100),
+        (240, 100),
+        (300, 100),
+        (0, 50),
+        (60, 50),
+        (180, 50),
+        (240, 50),
+        (300, 50),
+    ):
+        hb, sb = calibrated_hs_to_bytes(target_h, target_s)
+        rt_h, rt_s = bytes_to_calibrated_hs(hb, sb)
+        hue_err = min((rt_h - target_h) % 360.0, (target_h - rt_h) % 360.0)
+        assert hue_err <= 5.0, (target_h, target_s, (hb, sb), (rt_h, rt_s))
+        assert abs(rt_s - target_s) <= 4.0, (target_h, target_s, (hb, sb), (rt_h, rt_s))
 
 
 # --- Commands -------------------------------------------------------------------------------
@@ -483,15 +529,21 @@ async def test_emulated_color_temp_on_rgb_lamp(
     assert state.attributes[ATTR_COLOR_MODE] == ColorMode.HS
     assert state.attributes[ATTR_HS_COLOR][0] == pytest.approx(240, abs=1)
 
-    # Setting hs_color directly also clears emulated COLOR_TEMP.
+    # Setting hs_color directly also clears emulated COLOR_TEMP and uses calibrated HS.
     await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_COLOR_TEMP_KELVIN: 2700})
     assert (
         hass.states.get(entity_id).attributes[ATTR_COLOR_MODE] == ColorMode.COLOR_TEMP
     )
-    await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_HS_COLOR: (120, 50)})
+    await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_HS_COLOR: (180, 50)})
+    assert (lamp.hue, lamp.saturation) == calibrated_hs_to_bytes(180, 50)
     state = hass.states.get(entity_id)
     assert state.attributes[ATTR_COLOR_MODE] == ColorMode.HS
-    assert state.attributes[ATTR_HS_COLOR] == pytest.approx((120, 50), abs=1)
+    assert state.attributes[ATTR_HS_COLOR] == pytest.approx((180, 50), abs=2)
+
+    # Pure white on the HS wheel sends the calibrated D65 white point (not sat_byte=0 violet).
+    await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_HS_COLOR: (0, 0)})
+    assert (lamp.hue, lamp.saturation) == (49, 161)
+    assert hass.states.get(entity_id).attributes[ATTR_HS_COLOR][1] < 3.0
 
 
 async def test_effect(hass: HomeAssistant, desk: str, sim: SimulatedMesh) -> None:

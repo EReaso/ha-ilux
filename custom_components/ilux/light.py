@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 from typing import Any
 
@@ -29,6 +28,11 @@ from iluxpy.const import (
     LIGHT_TYPES,
 )
 
+from .color_calibration import (
+    bytes_to_calibrated_hs,
+    calibrated_hs_to_bytes,
+    kelvin_to_emulated_hs_bytes,
+)
 from .const import (
     COLOR_TEMP_ZERO_IS_WARM,
     EMULATED_MAX_COLOR_TEMP_KELVIN,
@@ -143,40 +147,6 @@ def color_temp_to_kelvin(value: int) -> int:
         value = CCT_MAX - value
     span = MAX_COLOR_TEMP_KELVIN - MIN_COLOR_TEMP_KELVIN
     return round(MIN_COLOR_TEMP_KELVIN + value * span / CCT_MAX)
-
-
-# Calibrated (kelvin, hue_byte, sat_byte) anchor points for RGB-only iLUX lamps,
-# matched against a calibrated CCT bulb. On these fixtures, low sat_byte carries a
-# strong blue/magenta cast (weak green LED), so neutral-to-warm whites sit along
-# hue_byte 32..54 and sat_byte 138..245 rather than standard sRGB blackbody HS.
-_EMULATED_CT_ANCHORS: tuple[tuple[int, int, int], ...] = (
-    (1000, 21, 255),
-    (1800, 32, 245),
-    (2000, 36, 232),
-    (2500, 42, 216),
-    (3000, 45, 200),
-    (4000, 48, 178),
-    (5000, 51, 156),
-    (6500, 54, 138),
-)
-
-
-def kelvin_to_emulated_hs_bytes(kelvin: float) -> tuple[int, int]:
-    """Map a kelvin colour temperature to calibrated lamp (hue, sat) bytes."""
-    kelvin = min(
-        max(kelvin, EMULATED_MIN_COLOR_TEMP_KELVIN), EMULATED_MAX_COLOR_TEMP_KELVIN
-    )
-    mired = 1_000_000.0 / kelvin
-    for (k_lo, h_lo, s_lo), (k_hi, h_hi, s_hi) in itertools.pairwise(
-        _EMULATED_CT_ANCHORS
-    ):
-        if kelvin <= k_hi:
-            m_lo = 1_000_000.0 / k_lo
-            m_hi = 1_000_000.0 / k_hi
-            t = (m_lo - mired) / (m_lo - m_hi) if m_lo != m_hi else 0.0
-            return round(h_lo + t * (h_hi - h_lo)), round(s_lo + t * (s_hi - s_lo))
-    _, hue, sat = _EMULATED_CT_ANCHORS[-1]
-    return hue, sat
 
 
 def uses_emulated_color_temp(light: Light | None) -> bool:
@@ -300,9 +270,14 @@ class IluxLight(IluxEntity, LightEntity):
             return
         self._attr_is_on = state.is_on
         self._attr_brightness = state.brightness
+        hs_color = (
+            bytes_to_calibrated_hs(state.hue, state.saturation)
+            if emulated_ct and state.hue is not None and state.saturation is not None
+            else state.hs_color
+        )
         if state.effect_active and self._effects and state.effect is not None:
             self._clear_emulated_color_temp()
-            self._attr_hs_color = state.hs_color
+            self._attr_hs_color = hs_color
             self._attr_color_temp_kelvin = (
                 color_temp_to_kelvin(state.color_temp)
                 if state.color_temp is not None
@@ -330,7 +305,7 @@ class IluxLight(IluxEntity, LightEntity):
                 self._attr_color_temp_kelvin = self._emulated_color_temp_kelvin
                 self._attr_hs_color = None
                 return
-        self._attr_hs_color = state.hs_color
+        self._attr_hs_color = hs_color
         self._attr_color_temp_kelvin = (
             color_temp_to_kelvin(state.color_temp)
             if state.color_temp is not None and not emulated_ct
@@ -414,7 +389,15 @@ class IluxLight(IluxEntity, LightEntity):
                     await mesh.stop_effect(address)
                 if hs_color is not None:
                     self._clear_emulated_color_temp()
-                    await mesh.turn_on(address, brightness=brightness, hs=hs_color)
+                    if uses_emulated_color_temp(self.light):
+                        hue_byte, sat_byte = calibrated_hs_to_bytes(*hs_color)
+                        await mesh.turn_on(
+                            address,
+                            brightness=brightness,
+                            hs=bytes_to_hs(hue_byte, sat_byte),
+                        )
+                    else:
+                        await mesh.turn_on(address, brightness=brightness, hs=hs_color)
                     self._attr_hs_color = hs_color
                     self._attr_color_temp_kelvin = None
                     self._attr_color_mode = ColorMode.HS
