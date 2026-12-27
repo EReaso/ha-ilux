@@ -54,12 +54,18 @@ def lamp_device_info(mesh_name: str, address: int, light: Light | None) -> Devic
     because real lamps send it byte-reversed.
     """
     details = light.details if light is not None else None
+    if details is not None:
+        return DeviceInfo(
+            identifiers={(DOMAIN, lamp_unique_id(mesh_name, address))},
+            manufacturer=MANUFACTURER,
+            name=lamp_name(light, address),
+            model=model_name(details.device_type),
+            sw_version=str(details.firmware_version),
+        )
     return DeviceInfo(
         identifiers={(DOMAIN, lamp_unique_id(mesh_name, address))},
         manufacturer=MANUFACTURER,
         name=lamp_name(light, address),
-        model=model_name(details.device_type) if details is not None else None,
-        sw_version=str(details.firmware_version) if details is not None else None,
     )
 
 
@@ -130,9 +136,13 @@ class IluxEntity(Entity):
             return
         self._device_info_key = key
         details = light.details if light is not None else None
-        name = lamp_name(light, self.address)
-        model = model_name(details.device_type) if details is not None else None
-        sw_version = str(details.firmware_version) if details is not None else None
+        name: Any = light.name if light is not None and light.name else _UNDEFINED
+        model: Any = (
+            model_name(details.device_type) if details is not None else _UNDEFINED
+        )
+        sw_version: Any = (
+            str(details.firmware_version) if details is not None else _UNDEFINED
+        )
         self._attr_device_info = lamp_device_info(
             self.coordinator.mesh_name, self.address, light
         )

@@ -18,11 +18,21 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util.color import color_temperature_to_rgb
 from iluxpy import DataType, DeviceType, Effect, IluxError, IluxMesh, Light
-from iluxpy.const import BUNCH_EFFECTS, EFFECT_NAMES, LIGHT_EFFECTS, LIGHT_TYPES
+from iluxpy.color import rgb_to_hs_bytes
+from iluxpy.const import (
+    BUNCH_EFFECTS,
+    CCT_MAX,
+    EFFECT_NAMES,
+    LIGHT_EFFECTS,
+    LIGHT_TYPES,
+)
 
 from .const import (
     COLOR_TEMP_ZERO_IS_WARM,
+    EMULATED_MAX_COLOR_TEMP_KELVIN,
+    EMULATED_MIN_COLOR_TEMP_KELVIN,
     MAX_COLOR_TEMP_KELVIN,
     MIN_COLOR_TEMP_KELVIN,
     SIGNAL_NEW_LIGHT,
@@ -119,31 +129,65 @@ def is_light(light: Light | None) -> bool:
 
 
 def kelvin_to_color_temp(kelvin: float) -> int:
-    """Convert kelvin to iluxpy's 0-100 colour temperature scale."""
+    """Convert kelvin to iluxpy's 0-255 colour temperature scale."""
     kelvin = min(max(kelvin, MIN_COLOR_TEMP_KELVIN), MAX_COLOR_TEMP_KELVIN)
     span = MAX_COLOR_TEMP_KELVIN - MIN_COLOR_TEMP_KELVIN
-    value = round((kelvin - MIN_COLOR_TEMP_KELVIN) * 100 / span)
-    return value if COLOR_TEMP_ZERO_IS_WARM else 100 - value
+    value = round((kelvin - MIN_COLOR_TEMP_KELVIN) * CCT_MAX / span)
+    return value if COLOR_TEMP_ZERO_IS_WARM else CCT_MAX - value
 
 
 def color_temp_to_kelvin(value: int) -> int:
-    """Convert iluxpy's 0-100 colour temperature scale to kelvin."""
-    value = min(max(value, 0), 100)
+    """Convert iluxpy's 0-255 colour temperature scale to kelvin."""
+    value = min(max(value, 0), CCT_MAX)
     if not COLOR_TEMP_ZERO_IS_WARM:
-        value = 100 - value
+        value = CCT_MAX - value
     span = MAX_COLOR_TEMP_KELVIN - MIN_COLOR_TEMP_KELVIN
-    return round(MIN_COLOR_TEMP_KELVIN + value * span / 100)
+    return round(MIN_COLOR_TEMP_KELVIN + value * span / CCT_MAX)
+
+
+def kelvin_to_rgb(kelvin: float) -> tuple[int, int, int]:
+    """Convert a kelvin colour temperature to an RGB triple for RGB-only lamps."""
+    red, green, blue = color_temperature_to_rgb(kelvin)
+    return (
+        min(max(round(red), 0), 255),
+        min(max(round(green), 0), 255),
+        min(max(round(blue), 0), 255),
+    )
+
+
+def uses_emulated_color_temp(light: Light | None) -> bool:
+    """Return True for RGB-only lamps that emulate colour temperature over RGB."""
+    details = light.details if light is not None else None
+    return (
+        details is not None
+        and details.supports_color
+        and not details.supports_color_temp
+    )
+
+
+def _hs_bytes_match(actual: tuple[int, int], expected: tuple[int, int]) -> bool:
+    """Return True if two lamp (hue, sat) byte pairs match within rounding tolerance."""
+    h1, s1 = actual
+    h2, s2 = expected
+    if abs(s1 - s2) > 1:
+        return False
+    if s1 <= 1 and s2 <= 1:
+        return True
+    hue_diff = min((h1 - h2) % 256, (h2 - h1) % 256)
+    return hue_diff <= 1
 
 
 def supported_color_modes(light: Light | None) -> set[ColorMode]:
-    """Return the colour modes a lamp supports, from its device details."""
+    """Return the colour modes a lamp supports, from its device details.
+
+    Color-only lamps (such as ``LIGHT_RGB`` floodlights) also expose ``COLOR_TEMP``
+    by emulating colour temperature over RGB.
+    """
     details = light.details if light is not None else None
     if details is None:
         return set(DEFAULT_COLOR_MODES)
-    if details.supports_color and details.supports_color_temp:
-        return {ColorMode.HS, ColorMode.COLOR_TEMP}
     if details.supports_color:
-        return {ColorMode.HS}
+        return {ColorMode.HS, ColorMode.COLOR_TEMP}
     if details.supports_color_temp:
         return {ColorMode.COLOR_TEMP}
     if details.supports_brightness:
@@ -183,7 +227,16 @@ class IluxLight(IluxEntity, LightEntity):
         self._effects: dict[str, Effect | int] = {}
         # Effects the lamp reported running that the app doesn't list for its type.
         self._extra_effects: dict[str, Effect | int] = {}
+        # Last emulated colour temperature requested on an RGB-only lamp, and the
+        # (hue, sat) bytes sent for it so matching reports keep COLOR_TEMP mode.
+        self._emulated_color_temp_kelvin: int | None = None
+        self._emulated_color_temp_hs: tuple[int, int] | None = None
         self._async_update_attrs(self.light)
+
+    @callback
+    def _clear_emulated_color_temp(self) -> None:
+        self._emulated_color_temp_kelvin = None
+        self._emulated_color_temp_hs = None
 
     @callback
     def _async_light_updated(self, light: Light) -> None:
@@ -194,6 +247,14 @@ class IluxLight(IluxEntity, LightEntity):
         """Set the entity attributes from the lamp's capabilities and last reported state."""
         modes = supported_color_modes(light)
         self._attr_supported_color_modes = modes
+        emulated_ct = uses_emulated_color_temp(light)
+        if emulated_ct:
+            self._attr_min_color_temp_kelvin = EMULATED_MIN_COLOR_TEMP_KELVIN
+            self._attr_max_color_temp_kelvin = EMULATED_MAX_COLOR_TEMP_KELVIN
+        else:
+            self._attr_min_color_temp_kelvin = MIN_COLOR_TEMP_KELVIN
+            self._attr_max_color_temp_kelvin = MAX_COLOR_TEMP_KELVIN
+            self._clear_emulated_color_temp()
         effects: dict[str, Effect | int] = {
             effect_name(effect): effect for effect in supported_effects(light)
         }
@@ -215,18 +276,42 @@ class IluxLight(IluxEntity, LightEntity):
             return
         self._attr_is_on = state.is_on
         self._attr_brightness = state.brightness
-        self._attr_hs_color = state.hs_color
-        self._attr_color_temp_kelvin = (
-            color_temp_to_kelvin(state.color_temp)
-            if state.color_temp is not None
-            else None
-        )
         if state.effect_active and self._effects and state.effect is not None:
+            self._clear_emulated_color_temp()
+            self._attr_hs_color = state.hs_color
+            self._attr_color_temp_kelvin = (
+                color_temp_to_kelvin(state.color_temp)
+                if state.color_temp is not None
+                else None
+            )
             self._attr_effect = self._effect_name_for(state.effect)
             self._attr_color_mode = self._effect_color_mode(modes)
             return
         # Lamps without effects that report one anyway get a regular colour mode.
         self._attr_effect = EFFECT_OFF if self._effects else None
+        if emulated_ct and self._emulated_color_temp_kelvin is not None:
+            if (
+                state.data_type == DataType.COLOR
+                and state.hue is not None
+                and state.saturation is not None
+                and self._emulated_color_temp_hs is not None
+                and not _hs_bytes_match(
+                    (state.hue, state.saturation), self._emulated_color_temp_hs
+                )
+            ):
+                # An external colour change (app/remote) left emulated CT mode.
+                self._clear_emulated_color_temp()
+            else:
+                self._attr_color_mode = ColorMode.COLOR_TEMP
+                self._attr_color_temp_kelvin = self._emulated_color_temp_kelvin
+                self._attr_hs_color = None
+                return
+        self._attr_hs_color = state.hs_color
+        self._attr_color_temp_kelvin = (
+            color_temp_to_kelvin(state.color_temp)
+            if state.color_temp is not None and not emulated_ct
+            else None
+        )
         wanted = (
             _DATA_TYPE_COLOR_MODES.get(state.data_type) if state.data_type else None
         )
@@ -292,6 +377,7 @@ class IluxLight(IluxEntity, LightEntity):
         effect_running = self.effect not in (None, EFFECT_OFF)
         try:
             if effect is not None and effect != EFFECT_OFF:
+                self._clear_emulated_color_temp()
                 if not self.is_on:
                     await mesh.turn_on(address)
                 await mesh.set_effect(self._effects[effect], address)
@@ -303,16 +389,35 @@ class IluxLight(IluxEntity, LightEntity):
                 if effect == EFFECT_OFF and effect_running:
                     await mesh.stop_effect(address)
                 if hs_color is not None:
+                    self._clear_emulated_color_temp()
                     await mesh.turn_on(address, brightness=brightness, hs=hs_color)
                     self._attr_hs_color = hs_color
+                    self._attr_color_temp_kelvin = None
                     self._attr_color_mode = ColorMode.HS
                 elif kelvin is not None:
-                    color_temp = kelvin_to_color_temp(kelvin)
-                    await mesh.turn_on(
-                        address, brightness=brightness, color_temp=color_temp
-                    )
-                    self._attr_color_temp_kelvin = color_temp_to_kelvin(color_temp)
-                    self._attr_color_mode = ColorMode.COLOR_TEMP
+                    if uses_emulated_color_temp(self.light):
+                        target_kelvin = round(
+                            min(
+                                max(kelvin, EMULATED_MIN_COLOR_TEMP_KELVIN),
+                                EMULATED_MAX_COLOR_TEMP_KELVIN,
+                            )
+                        )
+                        rgb = kelvin_to_rgb(target_kelvin)
+                        await mesh.turn_on(address, brightness=brightness, rgb=rgb)
+                        self._emulated_color_temp_kelvin = target_kelvin
+                        self._emulated_color_temp_hs = rgb_to_hs_bytes(*rgb)
+                        self._attr_color_temp_kelvin = target_kelvin
+                        self._attr_hs_color = None
+                        self._attr_color_mode = ColorMode.COLOR_TEMP
+                    else:
+                        self._clear_emulated_color_temp()
+                        color_temp = kelvin_to_color_temp(kelvin)
+                        await mesh.turn_on(
+                            address, brightness=brightness, color_temp=color_temp
+                        )
+                        self._attr_color_temp_kelvin = color_temp_to_kelvin(color_temp)
+                        self._attr_hs_color = None
+                        self._attr_color_mode = ColorMode.COLOR_TEMP
                 else:
                     await mesh.turn_on(address, brightness=brightness)
                 if effect_running and (effect == EFFECT_OFF or hs_color or kelvin):

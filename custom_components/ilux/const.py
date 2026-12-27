@@ -22,8 +22,12 @@ RECONNECT_MAX_DELAY: Final = 300.0
 # Dispatcher signal (format with entry_id) sent with a mesh address when a new lamp appears.
 SIGNAL_NEW_LIGHT: Final = "ilux_new_light_{}"
 
-# Colour temperature range exposed to Home Assistant. iluxpy uses the app's 0-100 slider.
+# Colour temperature range exposed to Home Assistant for native CCT lamps (0-255 slider:
+# 0 is warm, 255 is cold, per the app's CctView).
 MIN_COLOR_TEMP_KELVIN: Final = 2700
 MAX_COLOR_TEMP_KELVIN: Final = 6500
-# Which end of the 0-100 slider is warm still needs checking on a real lamp.
 COLOR_TEMP_ZERO_IS_WARM: Final = True
+
+# Colour temperature range emulated via RGB on color-only lamps (LIGHT_RGB, LIGHT_RGBW...).
+EMULATED_MIN_COLOR_TEMP_KELVIN: Final = 1000
+EMULATED_MAX_COLOR_TEMP_KELVIN: Final = 6500

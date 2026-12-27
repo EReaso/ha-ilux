@@ -43,8 +43,15 @@ from iluxpy import (
     LightState,
     ResponseTimeoutError,
 )
-from iluxpy.color import hs_to_bytes
-from iluxpy.const import BUNCH_EFFECTS, EFFECT_NAMES, LIGHT_EFFECTS, Opcode, QueryType
+from iluxpy.color import hs_to_bytes, rgb_to_hs_bytes
+from iluxpy.const import (
+    BUNCH_EFFECTS,
+    CCT_MAX,
+    EFFECT_NAMES,
+    LIGHT_EFFECTS,
+    Opcode,
+    QueryType,
+)
 from iluxpy.simulator import SimulatedLamp, SimulatedMesh
 import pytest
 from pytest_homeassistant_custom_component.common import (
@@ -54,6 +61,8 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.ilux.const import (
     DOMAIN,
+    EMULATED_MAX_COLOR_TEMP_KELVIN,
+    EMULATED_MIN_COLOR_TEMP_KELVIN,
     MANUFACTURER,
     MAX_COLOR_TEMP_KELVIN,
     MIN_COLOR_TEMP_KELVIN,
@@ -62,7 +71,9 @@ from custom_components.ilux.const import (
 from custom_components.ilux.light import (
     color_temp_to_kelvin,
     kelvin_to_color_temp,
+    kelvin_to_rgb,
     supported_color_modes,
+    uses_emulated_color_temp,
 )
 
 from . import (
@@ -106,10 +117,12 @@ async def _call(hass: HomeAssistant, service: str, entity_id: str, **data) -> No
     await hass.async_block_till_done()
 
 
-def _push(sim: SimulatedMesh, lamp: SimulatedLamp) -> None:
+def _push(
+    sim: SimulatedMesh, lamp: SimulatedLamp, opcode: Opcode = Opcode.DEVICE_STATE
+) -> None:
     """Make a lamp send a status report, as if changed from the app or a remote."""
     assert sim.client is not None
-    sim.client.push(lamp.address, Opcode.ONLINE_STATUS, lamp.status_block())
+    sim.client.push(lamp.address, opcode, lamp.status_block())
 
 
 async def _advance(hass: HomeAssistant, seconds: float) -> None:
@@ -194,10 +207,26 @@ async def test_devices(
             {ColorMode.HS, ColorMode.COLOR_TEMP},
             LIGHT_EFFECT_NAMES,
         ),
-        (DeviceType.LIGHT_RGBW, {ColorMode.HS}, LIGHT_EFFECT_NAMES),
-        (DeviceType.LIGHT_RGB, {ColorMode.HS}, LIGHT_EFFECT_NAMES),
-        (DeviceType.LIGHT_BELT, {ColorMode.HS}, LIGHT_EFFECT_NAMES),
-        (DeviceType.LIGHT_BUNCH, {ColorMode.HS}, BUNCH_EFFECT_NAMES),
+        (
+            DeviceType.LIGHT_RGBW,
+            {ColorMode.HS, ColorMode.COLOR_TEMP},
+            LIGHT_EFFECT_NAMES,
+        ),
+        (
+            DeviceType.LIGHT_RGB,
+            {ColorMode.HS, ColorMode.COLOR_TEMP},
+            LIGHT_EFFECT_NAMES,
+        ),
+        (
+            DeviceType.LIGHT_BELT,
+            {ColorMode.HS, ColorMode.COLOR_TEMP},
+            LIGHT_EFFECT_NAMES,
+        ),
+        (
+            DeviceType.LIGHT_BUNCH,
+            {ColorMode.HS, ColorMode.COLOR_TEMP},
+            BUNCH_EFFECT_NAMES,
+        ),
         (DeviceType.LIGHT_CCT, {ColorMode.COLOR_TEMP}, None),
         (DeviceType.LIGHT_DIMMABLE, {ColorMode.BRIGHTNESS}, None),
         (DeviceType.LIGHT_POWER_LI, {ColorMode.BRIGHTNESS}, None),
@@ -253,25 +282,33 @@ async def test_non_lights_are_skipped(
 def test_helpers() -> None:
     """Kelvin conversion and colour modes for lamps whose details are unknown."""
     assert kelvin_to_color_temp(MIN_COLOR_TEMP_KELVIN) == 0
-    assert kelvin_to_color_temp(MAX_COLOR_TEMP_KELVIN) == 100
-    assert kelvin_to_color_temp(4600) == 50
+    assert kelvin_to_color_temp(MAX_COLOR_TEMP_KELVIN) == CCT_MAX
+    assert kelvin_to_color_temp(4600) == round(CCT_MAX / 2)
     assert kelvin_to_color_temp(1000) == 0
-    assert kelvin_to_color_temp(10000) == 100
+    assert kelvin_to_color_temp(10000) == CCT_MAX
     assert color_temp_to_kelvin(0) == MIN_COLOR_TEMP_KELVIN
-    assert color_temp_to_kelvin(100) == MAX_COLOR_TEMP_KELVIN
-    assert color_temp_to_kelvin(50) == 4600
-    for value in range(101):
+    assert color_temp_to_kelvin(CCT_MAX) == MAX_COLOR_TEMP_KELVIN
+    for value in range(CCT_MAX + 1):
         assert kelvin_to_color_temp(color_temp_to_kelvin(value)) == value
 
     unknown = Light(address=0x81, state=LightState(address=0x81))
     assert supported_color_modes(unknown) == {ColorMode.HS, ColorMode.COLOR_TEMP}
     assert supported_color_modes(None) == {ColorMode.HS, ColorMode.COLOR_TEMP}
+    assert not uses_emulated_color_temp(unknown)
     known = Light(
         address=0x81,
         state=LightState(address=0x81),
         details=DeviceDetails(0x81, DeviceType.LIGHT_CCT, 1, 17, DESK_MAC, b"\0" * 6),
     )
     assert supported_color_modes(known) == {ColorMode.COLOR_TEMP}
+    assert not uses_emulated_color_temp(known)
+    rgb_only = Light(
+        address=0x81,
+        state=LightState(address=0x81),
+        details=DeviceDetails(0x81, DeviceType.LIGHT_RGB, 4, 7, DESK_MAC, b"\0" * 6),
+    )
+    assert supported_color_modes(rgb_only) == {ColorMode.HS, ColorMode.COLOR_TEMP}
+    assert uses_emulated_color_temp(rgb_only)
 
 
 # --- Commands -------------------------------------------------------------------------------
@@ -328,14 +365,16 @@ async def test_hs_color(hass: HomeAssistant, desk: str, sim: SimulatedMesh) -> N
 async def test_color_temp(
     hass: HomeAssistant, desk: str, spot: str, sim: SimulatedMesh
 ) -> None:
-    """Colour temperature is mapped from kelvin to the lamp's 0-100 scale."""
+    """Colour temperature is mapped from kelvin to the lamp's 0-255 scale."""
     await _call(hass, SERVICE_TURN_ON, desk, **{ATTR_COLOR_TEMP_KELVIN: 4600})
     lamp = sim.lamp(0x81)
-    assert lamp.color_temp == 50
+    assert lamp.color_temp == kelvin_to_color_temp(4600)
     assert lamp.data_type == DataType.CCT
     state = hass.states.get(desk)
     assert state.attributes[ATTR_COLOR_MODE] == ColorMode.COLOR_TEMP
-    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == 4600
+    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == color_temp_to_kelvin(
+        lamp.color_temp
+    )
 
     await _call(
         hass,
@@ -345,12 +384,104 @@ async def test_color_temp(
     )
     lamp = sim.lamp(0x82)
     assert lamp.is_on
-    assert lamp.color_temp == 100
+    assert lamp.color_temp == CCT_MAX
     assert lamp.brightness == 200
     state = hass.states.get(spot)
     assert state.state == STATE_ON
     assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == MAX_COLOR_TEMP_KELVIN
     assert state.attributes[ATTR_BRIGHTNESS] == 200
+
+
+@pytest.mark.parametrize(
+    "lamps",
+    [
+        [
+            SimulatedLamp(
+                0x81,
+                mac=DESK_MAC,
+                name="Floodlight",
+                device_type=DeviceType.LIGHT_RGB,
+                is_on=True,
+                data_type=DataType.COLOR,
+                brightness=100,
+                hue=85,
+                saturation=255,
+            )
+        ]
+    ],
+)
+async def test_emulated_color_temp_on_rgb_lamp(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    entity_registry: er.EntityRegistry,
+    sim: SimulatedMesh,
+) -> None:
+    """RGB-only lamps emulate colour temperature over RGB and keep COLOR_TEMP mode."""
+    entity_id = _entity_id(entity_registry, 0x81)
+    lamp = sim.lamp(0x81)
+    assert lamp is not None
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert set(state.attributes[ATTR_SUPPORTED_COLOR_MODES]) == {
+        ColorMode.HS,
+        ColorMode.COLOR_TEMP,
+    }
+    assert (
+        state.attributes[ATTR_MIN_COLOR_TEMP_KELVIN] == EMULATED_MIN_COLOR_TEMP_KELVIN
+    )
+    assert (
+        state.attributes[ATTR_MAX_COLOR_TEMP_KELVIN] == EMULATED_MAX_COLOR_TEMP_KELVIN
+    )
+
+    # Setting a warm colour temperature sends RGB-mapped (hue, sat) and stays in COLOR_TEMP.
+    await _call(
+        hass,
+        SERVICE_TURN_ON,
+        entity_id,
+        **{ATTR_COLOR_TEMP_KELVIN: 2000, ATTR_BRIGHTNESS: 90},
+    )
+    expected_hs = rgb_to_hs_bytes(*kelvin_to_rgb(2000))
+    assert lamp.data_type == DataType.COLOR
+    assert (lamp.hue, lamp.saturation, lamp.brightness) == (*expected_hs, 90)
+    state = hass.states.get(entity_id)
+    assert state.attributes[ATTR_COLOR_MODE] == ColorMode.COLOR_TEMP
+    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == 2000
+    assert state.attributes[ATTR_BRIGHTNESS] == 90
+
+    # A real-lamp 0xDC report with placeholder hue=0, sat=255 must keep emulated COLOR_TEMP.
+    assert sim.client is not None
+    sim.client.push(0x81, Opcode.ONLINE_STATUS, bytes.fromhex("819703015a00ff810000"))
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state.attributes[ATTR_COLOR_MODE] == ColorMode.COLOR_TEMP
+    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == 2000
+    assert state.attributes[ATTR_BRIGHTNESS] == 0x5A
+
+    # Adjusting brightness alone preserves emulated COLOR_TEMP.
+    await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_BRIGHTNESS: 150})
+    state = hass.states.get(entity_id)
+    assert state.attributes[ATTR_COLOR_MODE] == ColorMode.COLOR_TEMP
+    assert state.attributes[ATTR_COLOR_TEMP_KELVIN] == 2000
+    assert state.attributes[ATTR_BRIGHTNESS] == 150
+
+    # An external colour change (0xDB with a different colour) leaves emulated COLOR_TEMP.
+    lamp.hue, lamp.saturation = hs_to_bytes(240, 100)
+    _push(sim, lamp, Opcode.DEVICE_STATE)
+    await hass.async_block_till_done()
+    state = hass.states.get(entity_id)
+    assert state.attributes[ATTR_COLOR_MODE] == ColorMode.HS
+    assert state.attributes[ATTR_HS_COLOR][0] == pytest.approx(240, abs=1)
+
+    # Setting hs_color directly also clears emulated COLOR_TEMP.
+    await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_COLOR_TEMP_KELVIN: 2700})
+    assert (
+        hass.states.get(entity_id).attributes[ATTR_COLOR_MODE] == ColorMode.COLOR_TEMP
+    )
+    await _call(hass, SERVICE_TURN_ON, entity_id, **{ATTR_HS_COLOR: (120, 50)})
+    state = hass.states.get(entity_id)
+    assert state.attributes[ATTR_COLOR_MODE] == ColorMode.HS
+    assert state.attributes[ATTR_HS_COLOR] == pytest.approx((120, 50), abs=1)
 
 
 async def test_effect(hass: HomeAssistant, desk: str, sim: SimulatedMesh) -> None:
@@ -600,7 +731,10 @@ async def test_new_lamp(
     state = hass.states.get(entity_id)
     assert state.state == STATE_ON
     assert state.attributes[ATTR_BRIGHTNESS] == 7
-    assert state.attributes[ATTR_SUPPORTED_COLOR_MODES] == [ColorMode.HS]
+    assert set(state.attributes[ATTR_SUPPORTED_COLOR_MODES]) == {
+        ColorMode.HS,
+        ColorMode.COLOR_TEMP,
+    }
     assert 0x83 in init_integration.runtime_data.known_addresses
     device = device_registry.async_get_device_by_identifier(
         (DOMAIN, f"{MESH_NAME}-0083"), init_integration.entry_id
@@ -700,3 +834,36 @@ async def test_name_and_details_unavailable(
     )
     assert device.name == "iLux 0x0081"
     assert device.model == "Light RGBWC"
+
+
+async def test_missing_details_retried_and_model_preserved(
+    hass: HomeAssistant,
+    config_entry: MockConfigEntry,
+    mock_ilux_mesh: list[IluxMesh],
+    entity_registry: er.EntityRegistry,
+    device_registry: dr.DeviceRegistry,
+    sim: SimulatedMesh,
+) -> None:
+    """Missing details at startup are retried when the lamp reports in."""
+    with patch.object(
+        IluxMesh, "get_details", side_effect=ResponseTimeoutError("no answer")
+    ):
+        await setup_entry(hass, config_entry)
+
+    entity_id = _entity_id(entity_registry, 0x81)
+    device = device_registry.async_get_device_by_identifier(
+        (DOMAIN, f"{MESH_NAME}-0081"), config_entry.entry_id
+    )
+    assert device is not None
+    assert device.model is None
+
+    # Next status report triggers a background retry of get_details.
+    _push(sim, sim.lamp(0x81), Opcode.ONLINE_STATUS)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    device = device_registry.async_get_device_by_identifier(
+        (DOMAIN, f"{MESH_NAME}-0081"), config_entry.entry_id
+    )
+    assert device is not None
+    assert device.model == "Light RGBWC"
+    assert hass.states.get(entity_id).state == STATE_ON

@@ -61,6 +61,8 @@ LIGHT_SETTLE_TIME = 1.0
 STALE_ADVERTISEMENT_SECONDS = 120.0
 # Lamps we failed to connect to are tried last for this long.
 FAILED_DEVICE_PENALTY_SECONDS = 300.0
+# Minimum interval between retries when a lamp's details or name were missed.
+INFO_RETRY_COOLDOWN = 30.0
 
 CONNECT_ERRORS = (IluxError, BleakError, TimeoutError)
 
@@ -99,9 +101,12 @@ class IluxMeshCoordinator:
         self._failed_addresses: dict[str, float] = {}
         self._waiting_for_device = False
         self._started = False
+        self._startup_done = False
         self._stopping = False
         self._ble_addresses: dict[int, str] = {}
         self._info_semaphore = asyncio.Semaphore(INFO_FETCH_CONCURRENCY)
+        self._fetching_info: set[int] = set()
+        self._info_retry_at: dict[int, float] = {}
 
     # --- Public API ------------------------------------------------------------------------------
 
@@ -219,6 +224,7 @@ class IluxMeshCoordinator:
             ),
             BluetoothScanningMode.PASSIVE,
         )
+        self._startup_done = True
         if not self.connected:
             # The connection dropped while we were fetching details.
             self._async_schedule_reconnect()
@@ -228,6 +234,7 @@ class IluxMeshCoordinator:
         """Stop reconnecting and adding lamps; return the tasks that were cancelled."""
         self._stopping = True
         self._started = False
+        self._startup_done = False
         if self._bluetooth_unsub is not None:
             self._bluetooth_unsub()
             self._bluetooth_unsub = None
@@ -240,6 +247,7 @@ class IluxMeshCoordinator:
         self._tasks.clear()
         self._connect_task = None
         self._pending_addresses.clear()
+        self._fetching_info.clear()
         return tasks
 
     async def async_stop(self) -> None:
@@ -460,6 +468,8 @@ class IluxMeshCoordinator:
             _LOGGER.debug(
                 "%s: reconnected through %s", self.mesh_name, service_info.address
             )
+            for address in list(self._known_addresses):
+                self._async_maybe_schedule_info_retry(address)
 
     # --- Callbacks (all run in the event loop) ---------------------------------------------------
 
@@ -510,6 +520,8 @@ class IluxMeshCoordinator:
             )
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
+        elif self._started and address in self._known_addresses:
+            self._async_maybe_schedule_info_retry(address)
 
     @callback
     def _async_notify_light(self, light: Light) -> None:
@@ -597,9 +609,50 @@ class IluxMeshCoordinator:
         if (current := mesh.get_light(address)) is not None:
             self._async_store_light(current)
 
+    @callback
+    def _async_maybe_schedule_info_retry(self, address: int) -> None:
+        """Retry fetching details/name if a known online lamp is still missing them."""
+        if (
+            self._stopping
+            or not self._startup_done
+            or not self.connected
+            or address in self._pending_addresses
+            or address in self._fetching_info
+        ):
+            return
+        light = self._lights.get(address)
+        if light is None or not light.online:
+            return
+        if light.details is not None and light.name is not None:
+            return
+        now = time.monotonic()
+        last = self._info_retry_at.get(address)
+        if last is not None and now - last < INFO_RETRY_COOLDOWN:
+            return
+        self._info_retry_at[address] = now
+        self._fetching_info.add(address)
+        task = self.entry.async_create_background_task(
+            self.hass,
+            self._async_refetch_info(address),
+            f"ilux {self.mesh_name} info {address:#06x}",
+        )
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _async_refetch_info(self, address: int) -> None:
+        try:
+            await self._async_fetch_info(address)
+        finally:
+            self._fetching_info.discard(address)
+        if not self._stopping and (light := self._lights.get(address)) is not None:
+            self._async_notify_light(light)
+
     async def _async_add_new_light(self, address: int) -> None:
         try:
             await self._async_fetch_info(address)
+            if self.connected and self.mesh is not None:
+                with contextlib.suppress(*CONNECT_ERRORS):
+                    await self.mesh.refresh(address)
         finally:
             self._pending_addresses.discard(address)
         if self._stopping:
