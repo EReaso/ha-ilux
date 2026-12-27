@@ -6,11 +6,8 @@ import logging
 from typing import Any
 
 from bleak.exc import BleakError
+from homeassistant.components import light as light_component
 from homeassistant.components.light import (
-    ATTR_BRIGHTNESS,
-    ATTR_COLOR_TEMP_KELVIN,
-    ATTR_EFFECT,
-    ATTR_HS_COLOR,
     EFFECT_OFF,
     ColorMode,
     LightEntity,
@@ -34,6 +31,25 @@ from .coordinator import IluxConfigEntry, IluxMeshCoordinator
 from .entity import IluxEntity
 
 _LOGGER = logging.getLogger(__name__)
+
+# HA 2027.1+ deprecates ATTR_* in favor of LightServiceArgument; prefer it when present.
+_LIGHT_ARGS: Any = getattr(light_component, "LightServiceArgument", None)
+_ARG_BRIGHTNESS: str = (
+    _LIGHT_ARGS.BRIGHTNESS
+    if _LIGHT_ARGS is not None
+    else light_component.ATTR_BRIGHTNESS
+)
+_ARG_COLOR_TEMP_KELVIN: str = (
+    _LIGHT_ARGS.COLOR_TEMP_KELVIN
+    if _LIGHT_ARGS is not None
+    else light_component.ATTR_COLOR_TEMP_KELVIN
+)
+_ARG_EFFECT: str = (
+    _LIGHT_ARGS.EFFECT if _LIGHT_ARGS is not None else light_component.ATTR_EFFECT
+)
+_ARG_HS_COLOR: str = (
+    _LIGHT_ARGS.HS_COLOR if _LIGHT_ARGS is not None else light_component.ATTR_HS_COLOR
+)
 
 PARALLEL_UPDATES = 0
 
@@ -261,10 +277,10 @@ class IluxLight(IluxEntity, LightEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the lamp on, optionally setting brightness, colour or an effect."""
-        brightness: int | None = kwargs.get(ATTR_BRIGHTNESS)
-        hs_color: tuple[float, float] | None = kwargs.get(ATTR_HS_COLOR)
-        kelvin: int | None = kwargs.get(ATTR_COLOR_TEMP_KELVIN)
-        effect: str | None = kwargs.get(ATTR_EFFECT)
+        brightness: int | None = kwargs.get(_ARG_BRIGHTNESS)
+        hs_color: tuple[float, float] | None = kwargs.get(_ARG_HS_COLOR)
+        kelvin: int | None = kwargs.get(_ARG_COLOR_TEMP_KELVIN)
+        effect: str | None = kwargs.get(_ARG_EFFECT)
         if effect is not None and effect != EFFECT_OFF and effect not in self._effects:
             raise ServiceValidationError(
                 f"Unknown effect {effect!r} for {self.entity_id}"

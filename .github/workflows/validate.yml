@@ -28,7 +28,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements_test.txt
-          pip install "git+https://github.com/EReaso/iluxpy@0240c68550aab6802e9fcb2a364089fbbc4e5479"
+          pip install "git+https://github.com/EReaso/iluxpy@2529da0a197bf416b37cc77c91a52e5b05219a7b"
 
       - name: Ruff (lint)
         run: ruff check .

@@ -14,6 +14,7 @@ from homeassistant.components.bluetooth import (
     async_discovered_service_info,
 )
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
+from homeassistant.core import HomeAssistant
 from iluxpy import (
     AuthenticationError,
     IluxAdvertisement,
@@ -35,9 +36,20 @@ VALIDATION_TIMEOUT = 30
 
 def _parse(
     service_info: BluetoothServiceInfoBleak,
+    hass: HomeAssistant | None = None,
 ) -> IluxAdvertisement | None:
-    """Parse an advertisement, returning ``None`` unless it is an iLUX lamp with a mesh name."""
+    """Parse an advertisement, checking all connectable scanners for full scan-response data."""
     parsed = parse_advertisement(service_info.device, service_info.advertisement)
+    if hass is not None and (parsed is None or parsed.mesh_address is None):
+        for dev in bluetooth.async_scanner_devices_by_address(
+            hass, service_info.address, connectable=True
+        ):
+            candidate = parse_advertisement(dev.ble_device, dev.advertisement)
+            if candidate is not None and candidate.mesh_name:
+                if candidate.mesh_address is not None:
+                    return candidate
+                if parsed is None:
+                    parsed = candidate
     if parsed is None or not parsed.mesh_name:
         return None
     return parsed
@@ -71,7 +83,9 @@ class IluxConfigFlow(ConfigFlow, domain=DOMAIN):
         self, discovery_info: BluetoothServiceInfoBleak
     ) -> ConfigFlowResult:
         """Handle a lamp found by Bluetooth discovery."""
-        if (parsed := _parse(discovery_info)) is None or parsed.mesh_name is None:
+        if (
+            parsed := _parse(discovery_info, self.hass)
+        ) is None or parsed.mesh_name is None:
             return self.async_abort(reason="not_supported")
         await self.async_set_unique_id(parsed.mesh_name)
         self._abort_if_unique_id_configured()
@@ -93,7 +107,7 @@ class IluxConfigFlow(ConfigFlow, domain=DOMAIN):
         current_ids = self._async_current_ids(include_ignore=False)
         self._discovered = {}
         for info in async_discovered_service_info(self.hass, connectable=True):
-            if (adv := _parse(info)) is None or adv.mesh_name is None:
+            if (adv := _parse(info, self.hass)) is None or adv.mesh_name is None:
                 continue
             name = adv.mesh_name
             if name in current_ids:
@@ -249,7 +263,7 @@ class IluxConfigFlow(ConfigFlow, domain=DOMAIN):
         """Return the connectable lamp of ``mesh_name`` with the strongest signal."""
         best: tuple[BluetoothServiceInfoBleak, IluxAdvertisement] | None = None
         for service_info in async_discovered_service_info(self.hass, connectable=True):
-            parsed = _parse(service_info)
+            parsed = _parse(service_info, self.hass)
             if parsed is None or parsed.mesh_name != mesh_name:
                 continue
             if best is None or _rssi(service_info) > _rssi(best[0]):

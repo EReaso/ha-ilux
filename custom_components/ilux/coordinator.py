@@ -285,9 +285,29 @@ class IluxMeshCoordinator:
     ) -> IluxAdvertisement | None:
         """Return the advertisement if it comes from a lamp of our mesh."""
         adv = parse_advertisement(service_info.device, service_info.advertisement)
+        if adv is None or adv.mesh_address is None:
+            for dev in bluetooth.async_scanner_devices_by_address(
+                self.hass, service_info.address, connectable=True
+            ):
+                candidate = parse_advertisement(dev.ble_device, dev.advertisement)
+                if candidate is not None and candidate.mesh_name == self.mesh_name:
+                    if candidate.mesh_address is not None:
+                        return candidate
+                    if adv is None:
+                        adv = candidate
         if adv is None or adv.mesh_name != self.mesh_name:
             return None
         return adv
+
+    @callback
+    def _async_has_proxy_path(self, address: str) -> bool:
+        """Return True if a remote Bluetooth proxy (e.g. ESPHome) can reach ``address``."""
+        return any(
+            getattr(dev.scanner, "connector", None) is not None
+            for dev in bluetooth.async_scanner_devices_by_address(
+                self.hass, address, connectable=True
+            )
+        )
 
     @callback
     def _async_best_service_info(self) -> BluetoothServiceInfoBleak | None:
@@ -307,14 +327,14 @@ class IluxMeshCoordinator:
         ]
         pool = fresh or candidates
 
-        def _rank(info: BluetoothServiceInfoBleak) -> tuple[bool, int]:
+        def _rank(info: BluetoothServiceInfoBleak) -> tuple[bool, bool, int]:
             failed_at = self._failed_addresses.get(info.address)
             recently_failed = (
                 failed_at is not None
                 and now - failed_at < FAILED_DEVICE_PENALTY_SECONDS
             )
             rssi = info.rssi if info.rssi is not None else -127
-            return (not recently_failed, rssi)
+            return (not recently_failed, self._async_has_proxy_path(info.address), rssi)
 
         return max(pool, key=_rank)
 

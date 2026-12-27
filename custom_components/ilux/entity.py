@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from homeassistant.core import callback
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, typing as ha_typing
 from homeassistant.helpers.device_registry import DeviceCollisionError, DeviceInfo
 from homeassistant.helpers.entity import Entity
-from homeassistant.helpers.typing import UNDEFINED, UndefinedType
 from iluxpy import DeviceType, Light
 
 from .const import DOMAIN, MANUFACTURER
@@ -17,6 +17,11 @@ from .coordinator import IluxMeshCoordinator
 _LOGGER = logging.getLogger(__name__)
 
 _ACRONYMS = {"RGB", "RGBW", "RGBWC", "CCT", "LI"}
+# HA 2027.12+ replaces UNDEFINED with Undefined; look up Undefined first to avoid
+# triggering the deprecation warning on newer HA while staying compatible with 2026.10.
+_UNDEFINED: Any = getattr(ha_typing, "Undefined", None)
+if _UNDEFINED is None:
+    _UNDEFINED = ha_typing.UNDEFINED
 
 
 def lamp_unique_id(mesh_name: str, address: int) -> str:
@@ -46,18 +51,16 @@ def lamp_device_info(mesh_name: str, address: int, light: Light | None) -> Devic
 
     The Bluetooth address is added separately, from advertisements (see
     :meth:`IluxEntity._async_update_device`); the MAC in the lamp's details is not used
-    because its byte order has not been verified against real lamps.
+    because real lamps send it byte-reversed.
     """
-    info = DeviceInfo(
+    details = light.details if light is not None else None
+    return DeviceInfo(
         identifiers={(DOMAIN, lamp_unique_id(mesh_name, address))},
         manufacturer=MANUFACTURER,
         name=lamp_name(light, address),
+        model=model_name(details.device_type) if details is not None else None,
+        sw_version=str(details.firmware_version) if details is not None else None,
     )
-    details = light.details if light is not None else None
-    if details is not None:
-        info["model"] = model_name(details.device_type)
-        info["sw_version"] = str(details.firmware_version)
-    return info
 
 
 class IluxEntity(Entity):
@@ -126,11 +129,16 @@ class IluxEntity(Entity):
         if key == self._device_info_key or self.device_entry is None:
             return
         self._device_info_key = key
-        info = lamp_device_info(self.coordinator.mesh_name, self.address, light)
-        self._attr_device_info = info
+        details = light.details if light is not None else None
+        name = lamp_name(light, self.address)
+        model = model_name(details.device_type) if details is not None else None
+        sw_version = str(details.firmware_version) if details is not None else None
+        self._attr_device_info = lamp_device_info(
+            self.coordinator.mesh_name, self.address, light
+        )
         device_registry = dr.async_get(self.hass)
         device_id = self.device_entry.id
-        connections: set[tuple[str, str]] | UndefinedType = UNDEFINED
+        connections: Any = _UNDEFINED
         if ble_address is not None:
             connection = (dr.CONNECTION_BLUETOOTH, dr.format_mac(ble_address))
             owner = device_registry.async_get_device_by_connection(
@@ -141,9 +149,9 @@ class IluxEntity(Entity):
         try:
             device_registry.async_update_device(
                 device_id,
-                name=info.get("name"),
-                model=info.get("model"),
-                sw_version=info.get("sw_version"),
+                name=name,
+                model=model,
+                sw_version=sw_version,
                 new_connections=connections,
             )
         except DeviceCollisionError as err:

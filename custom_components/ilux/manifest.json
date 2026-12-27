@@ -15,6 +15,6 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/EReaso/ha-ilux/issues",
   "loggers": ["iluxpy"],
-  "requirements": ["iluxpy@git+https://github.com/EReaso/iluxpy@0240c68550aab6802e9fcb2a364089fbbc4e5479"],
+  "requirements": ["iluxpy@git+https://github.com/EReaso/iluxpy@2529da0a197bf416b37cc77c91a52e5b05219a7b"],
   "version": "0.1.0"
 }
