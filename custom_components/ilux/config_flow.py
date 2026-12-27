@@ -279,7 +279,7 @@ class IluxConfigFlow(ConfigFlow, domain=DOMAIN):
         except AuthenticationError:
             return {"base": "invalid_auth"}
         except (IluxError, BleakError, TimeoutError) as err:
-            _LOGGER.debug("Could not connect to mesh %s: %s", mesh_name, err)
+            _LOGGER.warning("Could not connect to mesh %s: %s", mesh_name, err)
             return {"base": "cannot_connect"}
         except Exception:
             _LOGGER.exception("Unexpected error connecting to mesh %s", mesh_name)

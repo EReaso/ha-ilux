@@ -43,6 +43,10 @@ Lamps in range are discovered automatically. Otherwise: Settings → Devices & S
 
 ## Known gaps
 
+- **Local Linux BlueZ (BlueZ #2383):** iLUX lamps omit the standard `0x2902` CCCD on their notify
+  characteristic (only exposing a `0x2901` `"Status"` user description). Stock BlueZ synthesizes a
+  fake `0x2902` at that handle, which breaks `StartNotify`. Connect through an ESPHome Bluetooth
+  proxy, or run a BlueZ patched to discover single descriptors instead of synthesizing `0x2902`.
 - Which end of the colour-temperature scale is warm is unverified (`COLOR_TEMP_ZERO_IS_WARM` in `const.py`).
 - Discovery matches Telink's Bluetooth company ID, which other Telink-mesh brands share.
 

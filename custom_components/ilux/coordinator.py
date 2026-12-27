@@ -186,6 +186,9 @@ class IluxMeshCoordinator:
             # From here on, lamps we haven't seen yet are announced via SIGNAL_NEW_LIGHT.
             self._started = True
             await self._async_fetch_all_info(list(lights))
+            if self.connected:
+                with contextlib.suppress(*CONNECT_ERRORS):
+                    await self.mesh.refresh()
         except (AuthenticationError, InvalidCredentialsError) as err:
             await self.async_stop()
             raise ConfigEntryAuthFailed(
